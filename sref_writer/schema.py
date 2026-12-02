@@ -8,10 +8,60 @@ writer's more specific checks.
 from __future__ import annotations
 
 import functools
-from typing import Any
+import re
+from typing import TYPE_CHECKING, Any
 
 from . import snapshot
 from .errors import WriteRefusedError
+
+if TYPE_CHECKING:
+    from jsonschema import Draft202012Validator
+
+
+@functools.cache
+def _compile_pattern(pattern: str) -> re.Pattern[str]:
+    """Rewrite unescaped `$` outside character classes to `\\Z` for ECMA-262 matching."""
+    out: list[str] = []
+    in_class = False
+    escaped = False
+    for ch in pattern:
+        if escaped:
+            out.append(ch)
+            escaped = False
+            continue
+        if ch == "\\":
+            out.append(ch)
+            escaped = True
+            continue
+        if ch == "[" and not in_class:
+            in_class = True
+            out.append(ch)
+            continue
+        if ch == "]" and in_class:
+            in_class = False
+            out.append(ch)
+            continue
+        if ch == "$" and not in_class:
+            out.append(r"\Z")
+            continue
+        out.append(ch)
+    return re.compile("".join(out))
+
+
+@functools.cache
+def strict_validator_class() -> Any:
+    import jsonschema
+    from jsonschema import ValidationError, validators
+
+    def strict_pattern(_validator: Any, patrn: str, instance: Any, _schema: Any) -> Any:
+        if isinstance(instance, str) and not _compile_pattern(patrn).search(instance):
+            yield ValidationError(f"{instance!r} does not match {patrn!r}")
+
+    # types-jsonschema leaves extend() unannotated.
+    return validators.extend(  # type: ignore[no-untyped-call]
+        jsonschema.Draft202012Validator, {"pattern": strict_pattern}
+    )
+
 
 #: The pinned schemas, by the name a caller asks for.
 _SCHEMAS = {
@@ -37,13 +87,12 @@ def check(document: Any, name: str, prefix: str = "") -> None:
 
 
 @functools.cache
-def _validator(name: str):
-    import jsonschema
+def _validator(name: str) -> Draft202012Validator:
+    validator: Draft202012Validator = strict_validator_class()(_SCHEMAS[name]())
+    return validator
 
-    return jsonschema.Draft202012Validator(_SCHEMAS[name]())
 
-
-def check_version_scoped_members(document: Any, declared: str, supported: str) -> None:
+def check_version_scoped_members(document: Any, declared: object, supported: str) -> None:
     """Refuse members the document's own declared version does not define.
 
     Section 13 permits unknown standard members only in a document declaring a
@@ -64,7 +113,7 @@ def check_version_scoped_members(document: Any, declared: str, supported: str) -
     raise WriteRefusedError("member-not-defined-by-version", error.message, path)
 
 
-def _is_newer(declared: str, supported: str) -> bool:
+def _is_newer(declared: object, supported: str) -> bool:
     """Whether the document declares a later version in this compatibility line.
 
     The supported version is passed in rather than imported: it belongs to the
@@ -79,10 +128,9 @@ def _is_newer(declared: str, supported: str) -> bool:
 
 
 @functools.cache
-def _closed_recipe_validator():
-    import jsonschema
-
-    return jsonschema.Draft202012Validator(_closed(_SCHEMAS["recipe"]()))
+def _closed_recipe_validator() -> Draft202012Validator:
+    validator: Draft202012Validator = strict_validator_class()(_closed(_SCHEMAS["recipe"]()))
+    return validator
 
 
 def _closed(node: Any) -> Any:

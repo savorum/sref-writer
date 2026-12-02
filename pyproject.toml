@@ -19,7 +19,7 @@ license = "MIT"
 dependencies = ["jsonschema>=4.18"]
 
 [project.optional-dependencies]
-dev = ["ruff"]
+dev = ["mypy==2.4.1", "ruff==0.17.6", "types-jsonschema==4.26.0.20261006"]
 
 [project.urls]
 Specification = "https://github.com/savorum/sref"
@@ -33,7 +33,18 @@ packages = ["sref_writer"]
 # ships in the wheel and the sdist, and `tools/installed.py` checks that it
 # did.
 [tool.setuptools.package-data]
-sref_writer = ["_vendor/**/*.json"]
+sref_writer = ["_vendor/**/*.json", "py.typed"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+files = ["sref_writer"]
+
+# The conformance helpers load SREF Reader, a separate distribution, when it is
+# installed.
+[[tool.mypy.overrides]]
+module = ["sref_reader", "sref_reader.*"]
+ignore_missing_imports = true
 
 [tool.ruff]
 line-length = 100

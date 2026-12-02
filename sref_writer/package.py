@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import zipfile
 from typing import TYPE_CHECKING, Any
 
@@ -29,24 +30,19 @@ def write(document: dict[str, Any], assets: Mapping[str, bytes] | None = None) -
     """Build a package in memory, keyed by the recipe's own asset IDs."""
     assets = dict(assets or {})
     prepared = recipe_module.prepare(document)
-    recipe_bytes = recipe_module.write(prepared)
 
     declared = [asset for asset in prepared.get("assets") or [] if isinstance(asset, dict)]
-    manifest: dict[str, Any] = {
-        "sref_package": {"version": PACKAGE_VERSION},
-        "recipe": {
-            "path": "recipe.json",
-            "media_type": "application/json",
-            "sha256": hashlib.sha256(recipe_bytes).hexdigest(),
-            "size": len(recipe_bytes),
-        },
-    }
-
     entries: list[tuple[str, bytes]] = []
     manifest_assets: list[dict[str, Any]] = []
     for asset in declared:
         asset_id = asset.get("id")
         path = asset.get("path")
+        if not isinstance(path, str):
+            raise WriteRefusedError(
+                "unsafe-asset-path",
+                f"asset {asset_id!r} does not declare a string path",
+                f"assets[{asset_id}]",
+            )
         if asset_id not in assets:
             raise WriteRefusedError(
                 "missing-asset-entry",
@@ -55,7 +51,7 @@ def write(document: dict[str, Any], assets: Mapping[str, bytes] | None = None) -
             )
         content = assets.pop(asset_id)
         digest = hashlib.sha256(content).hexdigest()
-        # Corrected to the bytes written rather than trusted.
+        # Computed from the stored bytes rather than caller-supplied metadata.
         asset["sha256"] = digest
         asset["size"] = len(content)
         manifest_assets.append(
@@ -74,20 +70,24 @@ def write(document: dict[str, Any], assets: Mapping[str, bytes] | None = None) -
             "undeclared-archive-entry",
             f"bytes were supplied for {sorted(assets)!r}, which the recipe does not declare",
         )
-    # Always written, empty array included; the manifest schema requires it.
-    manifest["assets"] = manifest_assets
-
-    # The recipe is serialized once more because correcting the asset digests
-    # changed it, and the manifest must describe the bytes actually stored.
-    recipe_bytes = recipe_module.write(prepared)
-    manifest["recipe"]["sha256"] = hashlib.sha256(recipe_bytes).hexdigest()
-    manifest["recipe"]["size"] = len(recipe_bytes)
+    if entries:
+        schema.check(prepared, "recipe")
+    recipe_bytes = recipe_module.serialize(prepared)
+    manifest: dict[str, Any] = {
+        "sref_package": {"version": PACKAGE_VERSION},
+        "recipe": {
+            "path": "recipe.json",
+            "media_type": "application/json",
+            "sha256": hashlib.sha256(recipe_bytes).hexdigest(),
+            "size": len(recipe_bytes),
+        },
+        # Always written, empty array included; the manifest schema requires it.
+        "assets": manifest_assets,
+    }
 
     schema.check(manifest, "package-manifest", "manifest.json")
 
-    manifest_bytes = (
-        recipe_module.json.dumps(manifest, indent=2, ensure_ascii=False).encode("utf-8") + b"\n"
-    )
+    manifest_bytes = json.dumps(manifest, indent=2, ensure_ascii=False).encode("utf-8") + b"\n"
     return _archive([("manifest.json", manifest_bytes), ("recipe.json", recipe_bytes), *entries])
 
 

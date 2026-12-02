@@ -9,13 +9,15 @@ from __future__ import annotations
 
 import copy
 import json
-from typing import Any
+import math
+from typing import Any, TypeGuard
 
 from . import rational, schema, snapshot, units, validate
 from .errors import WriteRefusedError
 
 SUPPORTED_FORMAT = "0.5.0"
 SUPPORTED_REGISTRY = "0.3.0"
+MAX_DEPTH = 64
 
 #: The oldest versions a document may declare: the oldest vendored release.
 _OLDEST_FORMAT = snapshot.RELEASES[0]
@@ -25,6 +27,12 @@ _OLDEST_REGISTRY = snapshot.registry_versions()[0]
 _AMOUNT_MEMBERS = ("value", "min", "max")
 
 
+def serialize(prepared: dict[str, Any], *, indent: int | None = 2) -> bytes:
+    """Serialize an already prepared recipe document as UTF-8 SREF JSON."""
+    text = json.dumps(prepared, indent=indent, ensure_ascii=False, allow_nan=False)
+    return (text + ("\n" if indent is not None else "")).encode("utf-8")
+
+
 def write(document: dict[str, Any], *, indent: int | None = 2) -> bytes:
     """Serialize a recipe document as UTF-8 SREF JSON.
 
@@ -32,9 +40,21 @@ def write(document: dict[str, Any], *, indent: int | None = 2) -> bytes:
     so a reader must not depend on the formatting, and a writer is free to
     choose it. Compact output is `indent=None`.
     """
-    prepared = prepare(document)
-    text = json.dumps(prepared, indent=indent, ensure_ascii=False, allow_nan=False)
-    return (text + ("\n" if indent is not None else "")).encode("utf-8")
+    return serialize(prepare(document), indent=indent)
+
+
+def _check_depth(root: Any, *, max_depth: int = MAX_DEPTH) -> None:
+    containers = (dict, list, tuple)
+    stack: list[tuple[Any, int]] = [(root, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > max_depth:
+            raise WriteRefusedError(
+                "json-depth-limit",
+                f"nesting depth exceeds {max_depth}",
+            )
+        children = node.values() if isinstance(node, dict) else node
+        stack.extend((child, depth + 1) for child in children if isinstance(child, containers))
 
 
 def prepare(document: dict[str, Any]) -> dict[str, Any]:
@@ -44,12 +64,12 @@ def prepare(document: dict[str, Any]) -> dict[str, Any]:
     """
     if not isinstance(document, dict):
         raise WriteRefusedError("malformed-recipe", "a recipe document is a mapping")
+    _check_depth(document)
 
-    # Copied deeply, because normalization rewrites nested values.
     document = copy.deepcopy(document)
 
     # The version header first, for consumers sniffing an unknown file.
-    prepared = {"sref": _header(document.get("sref"))}
+    prepared: dict[str, Any] = {"sref": _header(document.get("sref"))}
     prepared.update({name: value for name, value in document.items() if name != "sref"})
     for required in ("id", "title"):
         if not prepared.get(required):
@@ -97,7 +117,9 @@ def prepare(document: dict[str, Any]) -> dict[str, Any]:
             for index, item in enumerate(_each(prepared["yields"]))
         ]
     for index, statement in enumerate(_each(prepared.get("nutrition"))):
-        basis = statement.get("basis") if isinstance(statement, dict) else None
+        if not isinstance(statement, dict):
+            continue
+        basis = statement.get("basis")
         if isinstance(basis, dict) and "quantity" in basis:
             basis["quantity"] = _quantity(
                 basis["quantity"],
@@ -105,16 +127,19 @@ def prepare(document: dict[str, Any]) -> dict[str, Any]:
                 registry,
                 temperature_code="temperature-nutrition-basis",
             )
+        for position, nutrient in enumerate(_each(statement.get("nutrients"))):
+            if isinstance(nutrient, dict) and "amount" in nutrient:
+                nutrient["amount"] = _amount(
+                    nutrient["amount"],
+                    f"nutrition[{index}].nutrients[{position}].amount",
+                )
     _normalize_microwave_percentages(prepared)
     _reject_nonfinite(prepared, "")
     _reject_control_characters(prepared, "")
 
-    # Whole-document checks run after normalization: identities and references
-    # first, for their specific categories, then the schema as the backstop.
+    # Semantic checks report specific requirements before schema validation.
     validate.check(prepared)
     schema.check(prepared, "recipe")
-    # Last, because it is the only check that depends on what the document
-    # declares rather than on what it contains (section 13).
     schema.check_version_scoped_members(prepared, prepared["sref"].get("version"), SUPPORTED_FORMAT)
     return prepared
 
@@ -154,7 +179,7 @@ def _normalize_microwave_percentages(document: dict[str, Any]) -> None:
                     ) from exc
 
 
-def _shaped(node: Any) -> bool:
+def _shaped(node: Any) -> TypeGuard[dict[str, Any]]:
     return isinstance(node, dict)
 
 
@@ -171,7 +196,6 @@ def _header(header: Any) -> dict[str, Any]:
     written = dict(header)
     written.setdefault("version", SUPPORTED_FORMAT)
     written.setdefault("unit_registry", SUPPORTED_REGISTRY)
-    # Each header member reports its own category.
     for member, oldest, supported, code in (
         ("version", _OLDEST_FORMAT, SUPPORTED_FORMAT, "unsupported-format-version"),
         ("unit_registry", _OLDEST_REGISTRY, SUPPORTED_REGISTRY, "unsupported-registry-version"),
@@ -191,25 +215,11 @@ def _compatible(declared: Any, oldest: str) -> bool:
     Older is refused; a version from the vendored range is written as declared,
     and a newer one in the same line is carried through untouched.
     """
-    got, want = _parse_version(declared), _parse_version(oldest)
+    got, want = validate.parse_version(declared), validate.parse_version(oldest)
     return got is not None and want is not None and got[0] == want[0] and got >= want
 
 
-def _parse_version(version: Any) -> tuple[int, int, int] | None:
-    if not isinstance(version, str):
-        return None
-    parts = version.split(".")
-    if len(parts) != 3:
-        return None
-    numbers = []
-    for part in parts:
-        if not part.isdigit() or (len(part) > 1 and part.startswith("0")):
-            return None
-        numbers.append(int(part))
-    return numbers[0], numbers[1], numbers[2]
-
-
-def _ingredient_section(section: Any, path: str, registry: units.Registry | None) -> dict[str, Any]:
+def _ingredient_section(section: Any, path: str, registry: units.Registry | None) -> Any:
     if not _shaped(section):
         return section
     prepared = dict(section)
@@ -226,7 +236,7 @@ def _ingredient_section(section: Any, path: str, registry: units.Registry | None
     return prepared
 
 
-def _equipment(item: Any, path: str, registry: units.Registry | None) -> dict[str, Any]:
+def _equipment(item: Any, path: str, registry: units.Registry | None) -> Any:
     if not _shaped(item):
         return item
     prepared = dict(item)
@@ -246,7 +256,7 @@ def _equipment(item: Any, path: str, registry: units.Registry | None) -> dict[st
     return prepared
 
 
-def _ingredient(ingredient: Any, path: str, registry: units.Registry | None) -> dict[str, Any]:
+def _ingredient(ingredient: Any, path: str, registry: units.Registry | None) -> Any:
     if not _shaped(ingredient):
         return ingredient
     prepared = dict(ingredient)
@@ -281,7 +291,7 @@ def _instruction_section(
     section: Any,
     path: str,
     registry: units.Registry | None,
-) -> dict[str, Any]:
+) -> Any:
     if not _shaped(section):
         return section
     prepared = dict(section)
@@ -298,7 +308,7 @@ def _instruction_section(
     return prepared
 
 
-def _step(step: Any, path: str, registry: units.Registry | None) -> dict[str, Any]:
+def _step(step: Any, path: str, registry: units.Registry | None) -> Any:
     if not _shaped(step):
         return step
     prepared = dict(step)
@@ -324,7 +334,7 @@ def _step(step: Any, path: str, registry: units.Registry | None) -> dict[str, An
     return prepared
 
 
-def _ingredient_use(use: Any, path: str, registry: units.Registry | None) -> dict[str, Any]:
+def _ingredient_use(use: Any, path: str, registry: units.Registry | None) -> Any:
     if not _shaped(use):
         return use
     prepared = dict(use)
@@ -345,7 +355,7 @@ def _ingredient_use(use: Any, path: str, registry: units.Registry | None) -> dic
     return prepared
 
 
-def _yield(value: Any, path: str, registry: units.Registry | None) -> dict[str, Any]:
+def _yield(value: Any, path: str, registry: units.Registry | None) -> Any:
     if not _shaped(value):
         return value
     prepared = dict(value)
@@ -375,7 +385,7 @@ def _quantity(
     if not isinstance(quantity, dict):
         raise WriteRefusedError("malformed-quantity", "a quantity is an object", path)
     kind = quantity.get("kind")
-    prepared = dict(quantity)
+    prepared: dict[str, Any] = dict(quantity)
     if kind == "opaque":
         if not str(prepared.get("text", "")).strip():
             raise WriteRefusedError(
@@ -431,7 +441,7 @@ def _quantity(
     raise WriteRefusedError("malformed-quantity", f"{kind!r} is not a quantity kind", path)
 
 
-def _simple(quantity: Any, path: str) -> dict[str, Any]:
+def _simple(quantity: Any, path: str) -> Any:
     if not _shaped(quantity):
         return quantity
     prepared = dict(quantity)
@@ -455,7 +465,7 @@ def _check_unit(
         registry.quantity(quantity["unit"], f"{path}.unit", temperature_code=temperature_code)
 
 
-def _temperature(temperature: Any, path: str, registry: units.Registry | None) -> dict[str, Any]:
+def _temperature(temperature: Any, path: str, registry: units.Registry | None) -> Any:
     if not _shaped(temperature):
         return temperature
     prepared = dict(temperature)
@@ -543,20 +553,19 @@ def _reject_control_characters(node: Any, path: str) -> None:
         for name, value in node.items():
             _reject_control_characters(name, f"{path}.{name}" if path else name)
             _reject_control_characters(value, f"{path}.{name}" if path else name)
-    elif isinstance(node, list):
+    elif isinstance(node, (list, tuple)):
         for index, value in enumerate(node):
             _reject_control_characters(value, f"{path}[{index}]")
 
 
 def _reject_nonfinite(node: Any, path: str) -> None:
-    """Catch the values JSON cannot carry before json.dumps turns them into
-    `NaN` or `Infinity`, which are not JSON and which section 4 forbids."""
+    """Report nonfinite numbers with their document paths."""
     if isinstance(node, float):
-        if node != node or node in (float("inf"), float("-inf")):
+        if not math.isfinite(node):
             raise WriteRefusedError("nonfinite-json-number", "a nonfinite number is not JSON", path)
     elif isinstance(node, dict):
         for name, value in node.items():
             _reject_nonfinite(value, f"{path}.{name}" if path else name)
-    elif isinstance(node, list):
+    elif isinstance(node, (list, tuple)):
         for index, value in enumerate(node):
             _reject_nonfinite(value, f"{path}[{index}]")

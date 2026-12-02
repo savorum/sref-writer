@@ -19,7 +19,15 @@ import functools
 import hashlib
 import json
 from importlib import resources
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import sys
+
+    if sys.version_info >= (3, 11):
+        from importlib.resources.abc import Traversable
+    else:
+        from importlib.abc import Traversable
 
 #: The vendored releases, oldest first. Each sits in `_vendor/sref-<version>`,
 #: so a later one arrives beside it rather than overwriting it.
@@ -56,7 +64,7 @@ class SnapshotMismatchError(SnapshotCorruptError):
         super().__init__(f"{name} does not match the digest the snapshot recorded")
 
 
-def _resource(name: str, release: str):
+def _resource(name: str, release: str) -> Traversable:
     """Address one file in the snapshot.
 
     Joined a segment at a time because a resource is not a filesystem path,
@@ -76,7 +84,8 @@ def manifest(release: str = LATEST) -> dict[str, Any]:
     except FileNotFoundError as exc:
         # A build that shipped the modules without the data.
         raise SnapshotMissingError from exc
-    return json.loads(text)
+    loaded: dict[str, Any] = json.loads(text)
+    return loaded
 
 
 @functools.cache

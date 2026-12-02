@@ -1259,3 +1259,76 @@ class TranslationRelationships(unittest.TestCase):
             with self.subTest(code=code), self.assertRaises(WriteRefusedError) as caught:
                 sref_writer.write_recipe(body)
             self.assertEqual(caught.exception.code, code)
+
+
+class Hardening(unittest.TestCase):
+    def test_large_fraction_and_int_are_refused(self):
+        from fractions import Fraction
+
+        body = recipe()
+        body["yields"] = [
+            {"quantity": {"kind": "simple", "amount": {"value": Fraction(2**100, 3)}}}
+        ]
+        with self.assertRaises(WriteRefusedError) as caught:
+            sref_writer.write_recipe(body)
+        self.assertEqual(caught.exception.code, "rational-out-of-range")
+
+    def test_nutrient_amounts_are_normalized_and_range_checked(self):
+        body = recipe()
+        body["nutrition"] = [
+            {
+                "basis": {"kind": "per_serving"},
+                "nutrients": [
+                    {"nutrient": "energy", "amount": {"min": "10", "max": "5"}, "unit": "kcal"}
+                ],
+            }
+        ]
+        with self.assertRaises(WriteRefusedError) as caught:
+            sref_writer.write_recipe(body)
+        self.assertEqual(caught.exception.code, "range-order")
+
+    def test_asset_path_with_newline_is_refused(self):
+        body = recipe()
+        body["assets"] = [
+            {
+                "id": "a1",
+                "path": "assets/a1.bin\n",
+                "media_type": "application/octet-stream",
+                "sha256": "0" * 64,
+                "size": 1,
+            }
+        ]
+        with self.assertRaises(WriteRefusedError) as caught:
+            sref_writer.write_recipe(body)
+        self.assertEqual(caught.exception.code, "unsafe-asset-path")
+
+    def test_nesting_limit_counts_the_root_and_tuple_containers(self):
+        for wrap in (lambda value: {"x": value}, lambda value: [value], lambda value: (value,)):
+            nested = "leaf"
+            for _ in range(63):
+                nested = wrap(nested)
+            body = recipe(**{"x-org.example.deep": nested})
+            sref_writer.write_recipe(body)
+            body["x-org.example.deep"] = wrap(nested)
+            with self.assertRaises(WriteRefusedError) as caught:
+                sref_writer.write_recipe(body)
+            self.assertEqual(caught.exception.code, "json-depth-limit")
+
+    def test_the_independent_oracle_rejects_float_overflow(self):
+        from sref_writer import independent
+
+        data = sref_writer.write_recipe(recipe(**{"x-org.example.number": 1.25}))
+        self.assertEqual(independent.check_recipe(data), [])
+        problems = independent.check_recipe(data.replace(b"1.25", b"1e400"))
+        self.assertTrue(any("nonfinite JSON number" in problem for problem in problems), problems)
+
+    def test_bcp47_private_use_and_duplicate_variants(self):
+        from sref_writer.language import well_formed_bcp47
+
+        self.assertTrue(well_formed_bcp47("en-x-x"))
+        self.assertTrue(well_formed_bcp47("en-u-ca-gregory-x-u"))
+        self.assertTrue(well_formed_bcp47("en-X-foo"))
+        self.assertTrue(well_formed_bcp47("X-foo"))
+        self.assertFalse(well_formed_bcp47("en-scotland-SCOTLAND"))
+        self.assertFalse(well_formed_bcp47("en-a-foo-A-bar"))
+        self.assertFalse(well_formed_bcp47("en\n"))

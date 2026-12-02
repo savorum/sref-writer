@@ -18,19 +18,17 @@ from .language import well_formed_bcp47
 
 #: RFC 3339 full dates and date-times, as section 6.7 requires of `published` and
 #: `modified`. The shape is checked here and the calendar below.
-_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_DATE_TIME = re.compile(r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})$")
+_DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
+_DATE_TIME = re.compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?([Zz]|[+-][0-9]{2}:[0-9]{2})\Z"
+)
 
 #: An ISO 8601 duration: designators in order, weeks alongside the others, and a
 #: fraction only on the seconds. The specification names the standard without
 #: choosing among its variants; this is the writer's choice and the reader's.
 _DURATION = re.compile(
-    r"^P(?!$)(\d+Y)?(\d+M)?(\d+W)?(\d+D)?(T(?!$)(\d+H)?(\d+M)?(\d+(\.\d+)?S)?)?$",
+    r"^P(?!\Z)([0-9]+Y)?([0-9]+M)?([0-9]+W)?([0-9]+D)?(T(?!\Z)([0-9]+H)?([0-9]+M)?([0-9]+(\.[0-9]+)?S)?)?\Z",
 )
-
-#: A path below `assets/`, with nothing that could escape it, reported under
-#: the precise requirement rather than a generic pattern failure.
-_DRIVE_LETTER = re.compile(r"^[A-Za-z]:")
 
 
 def check(document: dict[str, Any]) -> None:
@@ -146,7 +144,7 @@ def _assets(document: dict[str, Any]) -> dict[str, dict[str, Any]]:
             assets[asset_id] = asset
 
         declared = asset.get("path")
-        if declared is not None and not isinstance(declared, str):
+        if not isinstance(declared, str):
             continue
         # Section 15's fifth rule compares paths after NFC and case folding.
         collated = _collate(declared)
@@ -167,17 +165,17 @@ def _assets(document: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return assets
 
 
-def _collate(declared: object) -> object:
+def _collate(declared: str) -> str:
     """One archive path reduced to what a reader will compare it as."""
-    if not isinstance(declared, str):
-        return declared
     return unicodedata.normalize("NFC", declared).casefold()
 
 
 def _safe_asset_path(value: Any) -> bool:
     if not isinstance(value, str) or not value.startswith("assets/"):
         return False
-    if "\\" in value or "\x00" in value or _DRIVE_LETTER.match(value):
+    if "\\" in value:
+        return False
+    if any(ord(ch) < 0x20 or ch == "\x7f" for ch in value):
         return False
     segments = value.split("/")
     return all(segment not in ("", ".", "..") for segment in segments[1:])
@@ -284,7 +282,8 @@ def _timings(document: dict[str, Any]) -> set[str]:
         microwave = assertion.get("microwave")
         if isinstance(microwave, dict):
             version = document.get("sref", {}).get("version")
-            if _version(version) is not None and _version(version) < (0, 4, 0):
+            parsed = parse_version(version)
+            if parsed is not None and parsed < (0, 4, 0):
                 raise WriteRefusedError(
                     "member-not-defined-by-version",
                     "microwave conditions were added in SREF 0.4.0",
@@ -375,12 +374,18 @@ def _dependencies(document: dict[str, Any]) -> None:
                 )
 
 
-def _version(value: object) -> tuple[int, int, int] | None:
-    try:
-        parts = tuple(int(part) for part in str(value).split("."))
-    except (TypeError, ValueError):
+def parse_version(value: object) -> tuple[int, int, int] | None:
+    if not isinstance(value, str):
         return None
-    return parts if len(parts) == 3 else None
+    parts = value.split(".")
+    if len(parts) != 3:
+        return None
+    numbers: list[int] = []
+    for part in parts:
+        if not (part.isascii() and part.isdigit()) or (len(part) > 1 and part.startswith("0")):
+            return None
+        numbers.append(int(part))
+    return numbers[0], numbers[1], numbers[2]
 
 
 def _microwave(microwave: dict[str, Any], path: str) -> None:

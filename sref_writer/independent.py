@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import pathlib
 import sys
 import zipfile
@@ -51,45 +52,44 @@ def check_package(data: bytes) -> list[str]:
     except zipfile.BadZipFile as exc:
         return [f"not a readable ZIP archive: {exc}"]
 
-    names = archive.namelist()
-    for name in names:
-        _safe_path(name, problems)
-    problems.extend(
-        f"the package has no root {required}"
-        for required in ("manifest.json", "recipe.json")
-        if required not in names
-    )
-    if problems:
+    with archive:
+        names = archive.namelist()
+        for name in names:
+            _safe_path(name, problems)
+        problems.extend(
+            f"the package has no root {required}"
+            for required in ("manifest.json", "recipe.json")
+            if required not in names
+        )
+        if problems:
+            return problems
+
+        manifest = _decode(archive.read("manifest.json"), "manifest.json", problems)
+        if manifest is None:
+            return problems
+        _schema(manifest, snapshot.manifest_schema(), "manifest.json", problems)
+
+        recipe_bytes = archive.read("recipe.json")
+        problems.extend(check_recipe(recipe_bytes))
+        _entry_matches(manifest.get("recipe"), recipe_bytes, "recipe.json", problems)
+
+        document = _decode(recipe_bytes, "recipe.json", [])
+        declared = {entry.get("path") for entry in _entries(manifest.get("assets"))}
+        for entry in _entries(manifest.get("assets")):
+            path = entry.get("path")
+            if path not in names:
+                problems.append(f"the manifest declares {path!r}, which the package does not carry")
+                continue
+            _entry_matches(entry, archive.read(path), path, problems)
+        problems.extend(
+            f"{name!r} is carried but declared nowhere"
+            for name in names
+            if name not in declared | {"manifest.json", "recipe.json"} and not name.endswith("/")
+        )
+
+        if isinstance(document, dict):
+            _assets_agree(document.get("assets"), manifest.get("assets"), problems)
         return problems
-
-    manifest = _decode(archive.read("manifest.json"), "manifest.json", problems)
-    if manifest is None:
-        return problems
-    _schema(manifest, snapshot.manifest_schema(), "manifest.json", problems)
-
-    recipe_bytes = archive.read("recipe.json")
-    problems.extend(check_recipe(recipe_bytes))
-    _entry_matches(manifest.get("recipe"), recipe_bytes, "recipe.json", problems)
-
-    document = _decode(recipe_bytes, "recipe.json", [])
-    declared = {entry.get("path") for entry in _entries(manifest.get("assets"))}
-    for entry in _entries(manifest.get("assets")):
-        path = entry.get("path")
-        if path not in names:
-            problems.append(f"the manifest declares {path!r}, which the package does not carry")
-            continue
-        _entry_matches(entry, archive.read(path), path, problems)
-    problems.extend(
-        f"{name!r} is carried but declared nowhere"
-        for name in names
-        if name not in declared | {"manifest.json", "recipe.json"} and not name.endswith("/")
-    )
-
-    # The manifest and the recipe must say the same thing about every asset,
-    # which is a rule about two documents rather than about either one.
-    if isinstance(document, dict):
-        _assets_agree(document.get("assets"), manifest.get("assets"), problems)
-    return problems
 
 
 def check_bundle(data: bytes) -> list[str]:
@@ -99,38 +99,54 @@ def check_bundle(data: bytes) -> list[str]:
     except zipfile.BadZipFile as exc:
         return [f"not a readable ZIP bundle: {exc}"]
 
-    names = archive.namelist()
-    for name in names:
-        _safe_path(name, problems)
-    if "manifest.json" not in names:
-        return [*problems, "the bundle has no root manifest.json"]
+    with archive:
+        names = archive.namelist()
+        for name in names:
+            _safe_path(name, problems)
+        if "manifest.json" not in names:
+            return [*problems, "the bundle has no root manifest.json"]
 
-    manifest = _decode(archive.read("manifest.json"), "manifest.json", problems)
-    if manifest is None:
+        manifest = _decode(archive.read("manifest.json"), "manifest.json", problems)
+        if manifest is None:
+            return problems
+        _schema(manifest, snapshot.bundle_manifest_schema(), "manifest.json", problems)
+
+        declared: set[str] = set()
+        for entry in _entries(manifest.get("recipes")):
+            path = entry.get("path")
+            member_id = entry.get("member_id")
+            if path != f"recipes/{member_id}.sref":
+                problems.append(f"member {member_id!r} declares path {path!r}")
+                continue
+            declared.add(path)
+            if path not in names:
+                problems.append(f"the manifest declares {path!r}, which the bundle does not carry")
+                continue
+            member = archive.read(path)
+            _entry_matches(entry, member, path, problems)
+            problems.extend(f"{path}: {problem}" for problem in check_package(member))
+        problems.extend(
+            f"{name!r} is carried but declared nowhere"
+            for name in names
+            if name != "manifest.json" and name not in declared and not name.endswith("/")
+        )
         return problems
-    _schema(manifest, snapshot.bundle_manifest_schema(), "manifest.json", problems)
 
-    declared: set[str] = set()
-    for entry in _entries(manifest.get("recipes")):
-        path = entry.get("path")
-        member_id = entry.get("member_id")
-        if path != f"recipes/{member_id}.sref":
-            problems.append(f"member {member_id!r} declares path {path!r}")
-            continue
-        declared.add(path)
-        if path not in names:
-            problems.append(f"the manifest declares {path!r}, which the bundle does not carry")
-            continue
-        member = archive.read(path)
-        _entry_matches(entry, member, path, problems)
-        # Every member must stand alone as a package.
-        problems.extend(f"{path}: {problem}" for problem in check_package(member))
-    problems.extend(
-        f"{name!r} is carried but declared nowhere"
-        for name in names
-        if name != "manifest.json" and name not in declared and not name.endswith("/")
-    )
-    return problems
+
+class NonFiniteNumberError(ValueError):
+    def __init__(self, token: str) -> None:
+        super().__init__(f"nonfinite JSON number {token!r}")
+
+
+def _reject_constant(token: str) -> Any:
+    raise NonFiniteNumberError(token)
+
+
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise NonFiniteNumberError(token)
+    return value
 
 
 def _decode(data: bytes, where: str, problems: list[str]) -> Any:
@@ -144,7 +160,12 @@ def _decode(data: bytes, where: str, problems: list[str]) -> Any:
         problems.append(f"{where} is not UTF-8: {exc}")
         return None
     try:
-        return json.loads(text, object_pairs_hook=_unique_members)
+        return json.loads(
+            text,
+            object_pairs_hook=_unique_members,
+            parse_constant=_reject_constant,
+            parse_float=_parse_finite_float,
+        )
     except ValueError as exc:
         problems.append(f"{where} is not valid SREF JSON: {exc}")
         return None
@@ -159,10 +180,10 @@ def _unique_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return seen
 
 
-def _schema(document: Any, schema: Any, where: str, problems: list[str]) -> None:
-    import jsonschema
+def _schema(document: Any, schema_doc: Any, where: str, problems: list[str]) -> None:
+    from . import schema as schema_module
 
-    for error in jsonschema.Draft202012Validator(schema).iter_errors(document):
+    for error in schema_module.strict_validator_class()(schema_doc).iter_errors(document):
         path = ".".join(str(part) for part in error.absolute_path)
         problems.append(f"{where}{'.' + path if path else ''}: {error.message}")
 

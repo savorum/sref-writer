@@ -15,7 +15,7 @@ from fractions import Fraction
 #: MAY be supported; this writer declines them so that arithmetic stays bounded.
 UINT64_MAX = 2**64 - 1
 
-_UNSIGNED = re.compile(r"^(?:0|[1-9][0-9]*|[1-9][0-9]*/[1-9][0-9]*)$")
+_UNSIGNED = re.compile(r"^(?:0|[1-9][0-9]*|[1-9][0-9]*/[1-9][0-9]*)\Z")
 
 
 class NotCanonicalError(ValueError):
@@ -40,11 +40,14 @@ def normalize(value: object, *, signed: bool = False) -> str:
     if isinstance(value, Fraction):
         if value < 0 and not signed:
             raise NotCanonicalError("noncanonical-rational-syntax", "an amount is not negative")
+        _check_fraction_range(value)
         return to_string(value)
     if isinstance(value, int) and not isinstance(value, bool):
         if value < 0 and not signed:
             raise NotCanonicalError("noncanonical-rational-syntax", "an amount is not negative")
-        return to_string(Fraction(value))
+        fraction = Fraction(value)
+        _check_fraction_range(fraction)
+        return to_string(fraction)
     # A string is validated rather than trusted, so a caller cannot smuggle a
     # non-canonical spelling past the writer by pre-formatting it.
     return to_string(parse(value, signed=signed))
@@ -104,6 +107,14 @@ def to_string(value: Fraction) -> str:
     if value.denominator == 1:
         return f"{sign}{value.numerator}"
     return f"{sign}{value.numerator}/{value.denominator}"
+
+
+def _check_fraction_range(value: Fraction) -> None:
+    if abs(value.numerator) > UINT64_MAX or value.denominator > UINT64_MAX:
+        raise NotCanonicalError(
+            "rational-out-of-range",
+            f"{value!r} exceeds the interoperability bound",
+        )
 
 
 def _exceeds_uint64(digits: str) -> bool:
