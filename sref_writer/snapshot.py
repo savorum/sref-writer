@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 
 #: The vendored releases, oldest first. Each sits in `_vendor/sref-<version>`,
 #: so a later one arrives beside it rather than overwriting it.
-RELEASES = ("0.4.0", "0.5.0")
+RELEASES = ("0.4.0", "0.5.0", "0.6.0")
 LATEST = RELEASES[-1]
 
 

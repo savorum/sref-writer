@@ -15,7 +15,7 @@ from typing import Any, TypeGuard
 from . import rational, schema, snapshot, units, validate
 from .errors import WriteRefusedError
 
-SUPPORTED_FORMAT = "0.5.0"
+SUPPORTED_FORMAT = "0.6.0"
 SUPPORTED_REGISTRY = "0.3.0"
 MAX_DEPTH = 64
 

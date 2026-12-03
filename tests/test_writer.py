@@ -237,18 +237,18 @@ class Versions(unittest.TestCase):
         written = sref_writer.write_recipe(recipe())
         self.assertEqual(
             json.loads(written)["sref"],
-            {"version": "0.5.0", "unit_registry": "0.3.0"},
+            {"version": "0.6.0", "unit_registry": "0.3.0"},
         )
         self.assertLess(written.index(b'"sref"'), written.index(b'"id"'))
 
     def test_a_compatible_newer_document_keeps_the_version_it_declared(self):
         # A newer compatible version is kept, not relabelled.
         body = recipe(
-            sref={"version": "0.6.0", "unit_registry": "0.3.0"},
+            sref={"version": "0.7.0", "unit_registry": "0.3.0"},
             publication={"status": "draft"},
         )
         written = json.loads(sref_writer.write_recipe(body))
-        self.assertEqual(written["sref"]["version"], "0.6.0")
+        self.assertEqual(written["sref"]["version"], "0.7.0")
         self.assertEqual(written["publication"], {"status": "draft"})
 
     def test_an_older_line_is_refused(self):
@@ -263,7 +263,7 @@ class Versions(unittest.TestCase):
     def test_a_release_older_than_the_vendored_ones_is_refused(self):
         for header, code in (
             ({"version": "0.3.0", "unit_registry": "0.3.0"}, "unsupported-format-version"),
-            ({"version": "0.5.0", "unit_registry": "0.1.0"}, "unsupported-registry-version"),
+            ({"version": "0.6.0", "unit_registry": "0.1.0"}, "unsupported-registry-version"),
         ):
             with self.subTest(header=header), self.assertRaises(WriteRefusedError) as caught:
                 sref_writer.write_recipe(recipe(sref=header))
@@ -557,7 +557,7 @@ class Units(unittest.TestCase):
         body = self.ingredient(
             quantity={"kind": "simple", "amount": {"value": 2}, "unit": "mass.decagram"},
         )
-        body["sref"] = {"version": "0.5.0", "unit_registry": "0.2.0"}
+        body["sref"] = {"version": "0.6.0", "unit_registry": "0.2.0"}
         self.assertEqual(self.refusal(body).code, "unknown-unit")
 
     def test_a_physical_unit_added_in_0_3_0_is_a_package_size(self):
@@ -581,7 +581,7 @@ class Units(unittest.TestCase):
         body = self.ingredient(
             quantity={"kind": "simple", "amount": {"value": 1}, "unit": "mass.smidgen"},
         )
-        body["sref"] = {"version": "0.5.0", "unit_registry": "0.4.0"}
+        body["sref"] = {"version": "0.6.0", "unit_registry": "0.4.0"}
         written = json.loads(sref_writer.write_recipe(body))
         self.assertEqual(
             written["ingredient_sections"][0]["ingredients"][0]["quantity"]["unit"],
@@ -1162,7 +1162,7 @@ class VersionScopedMembers(unittest.TestCase):
     refused rather than carried as opaque future data.
     """
 
-    def document(self, version: str = "0.5.0", **members) -> dict:
+    def document(self, version: str = "0.6.0", **members) -> dict:
         base = {
             "sref": {"version": version, "unit_registry": "0.3.0"},
             "id": "scoped",
@@ -1194,14 +1194,14 @@ class VersionScopedMembers(unittest.TestCase):
     def test_it_carries_a_compatible_newer_document_unchanged(self):
         written = json.loads(
             sref_writer.write_recipe(
-                self.document(version="0.6.0", future_standard_field={"value": 4})
+                self.document(version="0.7.0", future_standard_field={"value": 4})
             )
         )
-        self.assertEqual(written["sref"]["version"], "0.6.0")
+        self.assertEqual(written["sref"]["version"], "0.7.0")
         self.assertEqual(written["future_standard_field"], {"value": 4})
 
     def test_it_does_not_relabel_a_newer_document_as_its_own_version(self):
-        written = json.loads(sref_writer.write_recipe(self.document(version="0.6.0")))
+        written = json.loads(sref_writer.write_recipe(self.document(version="0.7.0")))
         self.assertNotEqual(written["sref"]["version"], sref_writer.SUPPORTED_FORMAT)
 
 
